@@ -20,6 +20,9 @@ const getContext = () => storage.getStore() || {};
 
 const getTracing = () => require('./tracing');
 
+// Headers to attach to outbound provider requests so the current request's
+// correlation ID travels end-to-end (API -> provider) and can be matched in
+// provider logs. Empty object when no correlation ID is in flight.
 const outboundHeaders = () => {
   const store = storage.getStore() || {};
   const headers = store.correlationId ? { 'x-correlation-id': store.correlationId } : {};

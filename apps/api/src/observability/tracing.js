@@ -1,5 +1,23 @@
 'use strict';
 
+// OpenTelemetry distributed tracing for the WhatsApp -> Deepgram -> backend ->
+// Horizon lifecycle.
+//
+// Tracing is opt-in. It starts when OTEL_EXPORTER_OTLP_ENDPOINT (or
+// OTEL_EXPORTER_OTLP_TRACES_ENDPOINT) is set, or OTEL_TRACING_ENABLED=true, and
+// is disabled by OTEL_TRACING_ENABLED=false or OTEL_SDK_DISABLED=true. When
+// disabled, every helper here is a cheap no-op.
+//
+// Coverage:
+//   - Express and inbound/outbound HTTP (WhatsApp webhook, Deepgram, Horizon,
+//     including `traceparent` on outgoing requests): auto-instrumentation.
+//   - Prisma and PostgreSQL: @prisma/instrumentation and instrumentation-pg.
+//   - BullMQ: trace context is injected into job data at enqueue time and
+//     extracted when the worker processes the job (see queue.service.js), so
+//     the worker span is a child of the webhook request.
+//   - @stellar/stellar-sdk: `submitTransaction` and `fetchBaseFee` spans via
+//     instrumentStellarServerTracing().
+
 const {
   context,
   createTraceState,
@@ -48,6 +66,7 @@ const formatTraceparent = (spanContext) => {
   return `00-${spanContext.traceId.toLowerCase()}-${spanContext.spanId.toLowerCase()}-${flags.toString(16).padStart(2, '0')}`;
 };
 
+// Loaded lazily so a process with tracing disabled never pays the import cost.
 const defaultSdkFactory = ({ serviceName }) => {
   const { NodeSDK } = require('@opentelemetry/sdk-node');
   const { OTLPTraceExporter } = require('@opentelemetry/exporter-trace-otlp-http');
@@ -70,6 +89,11 @@ const defaultSdkFactory = ({ serviceName }) => {
 
 let activeSdk = null;
 
+/**
+ * Start tracing. Must run before `http`, `express`, `pg` or Prisma are
+ * required so their instrumentation can patch them. Never throws: a tracing
+ * failure must not stop the API from serving payments.
+ */
 const startTracing = ({
   env = process.env,
   serviceName = env.OTEL_SERVICE_NAME || env.SERVICE_NAME || 'sendam-api',
@@ -82,6 +106,7 @@ const startTracing = ({
     const sdk = sdkFactory({ serviceName });
     sdk.start();
     activeSdk = sdk;
+    // Flush buffered spans on termination without taking over exit handling.
     process.once('SIGTERM', () => { shutdownTracing(); });
     logger.info('tracing_started', { serviceName });
     return { enabled: true, shutdown: shutdownTracing };
@@ -123,6 +148,7 @@ const normalizeTraceCarrier = (carrier) => {
   return out.traceparent ? out : null;
 };
 
+/** Serialize the active trace context (`traceparent`, `tracestate`) into a plain object. */
 const injectTraceContext = (carrier = {}, sourceContext = context.active()) => {
   propagation.inject(sourceContext, carrier);
   if (!carrier.traceparent) {
@@ -142,6 +168,7 @@ const injectTraceContext = (carrier = {}, sourceContext = context.active()) => {
   return carrier;
 };
 
+/** Rebuild a context from a carrier produced by injectTraceContext. */
 const extractTraceContext = (carrier, baseContext = context.active()) => {
   const normalized = normalizeTraceCarrier(carrier);
   if (!normalized) return baseContext;
@@ -174,6 +201,10 @@ const extractJobTraceContext = (job, baseContext = context.active()) => {
   return extractTraceContext(candidate, baseContext);
 };
 
+/**
+ * Run `fn` inside a new span. The span records exceptions and ends whether
+ * `fn` resolves or throws; the original result or error is always preserved.
+ */
 const withSpan = async (name, fn, { attributes, kind = SpanKind.INTERNAL, parent } = {}) => {
   const parentContext = parent || context.active();
   const span = getTracer().startSpan(name, { kind, attributes }, parentContext);
@@ -189,6 +220,10 @@ const withSpan = async (name, fn, { attributes, kind = SpanKind.INTERNAL, parent
   }
 };
 
+/**
+ * Wrap Horizon `submitTransaction` and `fetchBaseFee` in spans so the trace
+ * ends with the on-chain confirmation (ledger and hash on the span). Idempotent.
+ */
 const instrumentStellarServerTracing = (server) => {
   if (!server || server.__stellarTracingInstrumented) return server;
 
